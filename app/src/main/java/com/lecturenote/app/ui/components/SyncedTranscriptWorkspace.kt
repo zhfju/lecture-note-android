@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -59,6 +60,7 @@ fun SyncedTranscriptWorkspace(
     modifier: Modifier = Modifier,
     showLeftDrawer: Boolean = false,
     interimText: String = "",
+    emptyLeftHint: String = "",
     rightOpen: Boolean = false,
     onRightOpenChange: (Boolean) -> Unit = {},
     autoFollowBottom: Boolean = false,
@@ -93,14 +95,15 @@ fun SyncedTranscriptWorkspace(
             delay(3_000L)
             userScrolledAway = false
             if (segments.isNotEmpty()) {
-                listState.animateScrollToItem(segments.lastIndex)
+                listState.animateScrollToItem(segments.size)
             }
         }
     }
 
-    LaunchedEffect(segments.size, autoFollowBottom, userScrolledAway) {
+    val lastUpdatedAt = segments.lastOrNull()?.updatedAt ?: 0L
+    LaunchedEffect(segments.size, lastUpdatedAt, autoFollowBottom, userScrolledAway) {
         if (autoFollowBottom && !userScrolledAway && segments.isNotEmpty()) {
-            listState.animateScrollToItem(segments.lastIndex)
+            listState.animateScrollToItem(segments.size)
         }
     }
 
@@ -191,15 +194,18 @@ fun SyncedTranscriptWorkspace(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 24.dp, vertical = 28.dp),
+                                .padding(horizontal = 28.dp, vertical = 28.dp),
                             contentAlignment = Alignment.TopStart
                         ) {
-                            Text(
-                                text = interimText,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    color = Palette.TextInterim
+                            val displayLeft = interimText.ifBlank { emptyLeftHint }
+                            if (displayLeft.isNotEmpty()) {
+                                Text(
+                                    text = displayLeft,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        color = if (interimText.isNotBlank()) Palette.TextInterim else Palette.TextMuted
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
 
@@ -244,7 +250,7 @@ fun SyncedTranscriptWorkspace(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 24.dp, bottom = 112.dp)
+                    contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp)
                 ) {
                     itemsIndexed(
                         items = segments,
@@ -294,8 +300,10 @@ fun SyncedTranscriptWorkspace(
                                     modifier = Modifier
                                         .width(animatedRightDp)
                                         .padding(
-                                            horizontal = if (animatedRightDp > 48.dp) 24.dp else 0.dp,
-                                            vertical = 12.dp
+                                            start = if (animatedRightDp > 48.dp) 30.dp else 0.dp,
+                                            end = if (animatedRightDp > 48.dp) 24.dp else 0.dp,
+                                            top = 12.dp,
+                                            bottom = 12.dp
                                         )
                                 ) {
                                     if (animatedRightDp > 48.dp) {
@@ -310,6 +318,11 @@ fun SyncedTranscriptWorkspace(
                                 }
                             }
                         }
+                    }
+
+                    // Bottom anchor item guarantees scrolling to `segments.size` reveals full last row
+                    item(key = "bottom_anchor") {
+                        Spacer(modifier = Modifier.height(1.dp))
                     }
                 }
 
@@ -342,11 +355,12 @@ fun SyncedTranscriptWorkspace(
                     )
                 }
 
-                // Right edge pull-to-open strip + minimalist handle pill
+                // Right edge pull-to-open strip + minimalist handle pill centered on divider seam
+                val rightHandleClosed = animatedRightDp < 24.dp
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = (animatedRightDp - 24.dp).coerceAtLeast(0.dp))
+                        .padding(end = (animatedRightDp - 18.dp).coerceAtLeast(0.dp))
                         .width(36.dp)
                         .fillMaxHeight()
                         .draggable(
@@ -354,22 +368,23 @@ fun SyncedTranscriptWorkspace(
                             state = rightDragState,
                             onDragStopped = { snapRight() }
                         ),
-                    contentAlignment = Alignment.CenterEnd
+                    contentAlignment = if (rightHandleClosed) Alignment.CenterEnd else Alignment.Center
                 ) {
                     HandlePill(
-                        modifier = Modifier.padding(end = 6.dp),
+                        modifier = if (rightHandleClosed) Modifier.padding(end = 6.dp) else Modifier,
                         height = 48.dp
                     )
                 }
             }
         }
 
-        // Left edge pull-to-open/close strip + minimalist handle pill
+        // Left edge pull-to-open/close strip + minimalist handle pill centered on divider seam
         if (showLeftDrawer) {
+            val leftHandleClosed = animatedLeftDp < 24.dp
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .padding(start = (animatedLeftDp - 12.dp).coerceAtLeast(0.dp))
+                    .padding(start = (animatedLeftDp - 18.dp).coerceAtLeast(0.dp))
                     .width(36.dp)
                     .fillMaxHeight()
                     .draggable(
@@ -377,10 +392,10 @@ fun SyncedTranscriptWorkspace(
                         state = leftDragState,
                         onDragStopped = { snapLeft() }
                     ),
-                contentAlignment = Alignment.CenterStart
+                contentAlignment = if (leftHandleClosed) Alignment.CenterStart else Alignment.Center
             ) {
                 HandlePill(
-                    modifier = Modifier.padding(start = 6.dp),
+                    modifier = if (leftHandleClosed) Modifier.padding(start = 6.dp) else Modifier,
                     height = 48.dp
                 )
             }

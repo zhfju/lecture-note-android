@@ -42,9 +42,21 @@ interface LectureDao {
     @Query("UPDATE segments SET text = :text, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateSegmentText(id: Long, text: String, updatedAt: Long = System.currentTimeMillis())
 
+    @Query("UPDATE segments SET text = :text, endMs = :endMs, translation = NULL, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateSegmentMerged(id: Long, text: String, endMs: Long, updatedAt: Long = System.currentTimeMillis())
+
     @Query("UPDATE segments SET translation = :translation, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateSegmentTranslation(id: Long, translation: String, updatedAt: Long = System.currentTimeMillis())
 
     @Query("UPDATE segments SET text = :text, translation = :translation, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateSegmentBoth(id: Long, text: String, translation: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM segments WHERE id IN (:ids)")
+    suspend fun deleteSegmentsByIds(ids: List<Long>)
+
+    @Query("SELECT * FROM segments WHERE id = :id LIMIT 1")
+    suspend fun getSegmentById(id: Long): SegmentEntity?
+
+    @Query("SELECT * FROM segments WHERE recordingId = :recordingId ORDER BY segmentIndex DESC LIMIT :limit")
+    suspend fun getRecentSegmentsDesc(recordingId: String, limit: Int): List<SegmentEntity>
 }

@@ -76,14 +76,15 @@ fun RecordingScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Full-bleed 3-zone synchronized workspace
+        // Full-bleed 3-zone synchronized workspace (reserved bottom inset prevents button overlap)
         SyncedTranscriptWorkspace(
             segments = segments,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 56.dp),
+                .padding(top = 56.dp, bottom = 104.dp),
             showLeftDrawer = true,
             interimText = snapshot.interimText,
+            emptyLeftHint = if (snapshot.isPaused) "已暫停" else "聆聽中…",
             rightOpen = snapshot.translationEnabled,
             onRightOpenChange = { open ->
                 RecordingService.setTranslationEnabled(context, open)
@@ -136,52 +137,58 @@ fun RecordingScreen(
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        // Minimal bottom controls: pause/resume icon + stop purple circle
-        Row(
+        // Minimal bottom controls docked cleanly inside reserved 104dp tray (never overlaps text)
+        Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 26.dp),
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxWidth()
+                .background(Palette.Background)
+                .padding(top = 12.dp, bottom = 24.dp),
+            contentAlignment = Alignment.Center
         ) {
-            IconButton(
-                onClick = {
-                    if (snapshot.isPaused) {
-                        RecordingService.resume(context)
-                    } else {
-                        RecordingService.pause(context)
-                    }
-                },
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Palette.SurfaceElevated)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = if (snapshot.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    contentDescription = null,
-                    tint = Palette.TextPrimary,
-                    modifier = Modifier.size(26.dp)
-                )
-            }
+                IconButton(
+                    onClick = {
+                        if (snapshot.isPaused) {
+                            RecordingService.resume(context)
+                        } else {
+                            RecordingService.pause(context)
+                        }
+                    },
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Palette.SurfaceElevated)
+                ) {
+                    Icon(
+                        imageVector = if (snapshot.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = Palette.TextPrimary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
 
-            IconButton(
-                onClick = {
-                    val finishedId = snapshot.recordingId
-                    RecordingService.stop(context)
-                    onFinished(finishedId)
-                },
-                modifier = Modifier
-                    .size(64.dp)
-                    .clip(CircleShape)
-                    .background(Palette.Accent)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Stop,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(28.dp)
-                )
+                IconButton(
+                    onClick = {
+                        val finishedId = snapshot.recordingId
+                        RecordingService.stop(context)
+                        onFinished(finishedId)
+                    },
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(Palette.Accent)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Stop,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
             }
         }
     }

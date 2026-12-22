@@ -9,24 +9,30 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Single-mic dual-output recorder:
- * - Captures 16 kHz, 16-bit mono PCM once via AudioRecord (avoids tablet mic contention)
- * - Encodes AAC-LC directly into a local `.m4a` file (pause-aware timestamp continuity)
- * - Emits 100 ms PCM chunks to Gemini Live Transcribe WebSocket
+ * Single-mic dual-output recorder with decoupled capture & encode threads:
+ * - Reader thread pulls 16 kHz 16-bit mono PCM via AudioRecord without ever blocking on MediaCodec
+ * - Encoder thread encodes AAC-LC into local `.m4a` with pause-frozen timeline continuity
+ * - Emits 100 ms PCM chunks to the offline ASR engine
  */
 class AacPcmRecorder(
     private val outputFile: File,
     private val onPcmChunk: (ByteArray, Long) -> Unit
 ) {
+    private class PcmPacket(val bytes: ByteArray, val ptsUs: Long, val isEos: Boolean = false)
+
     private val isRunning = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private val totalSamples = AtomicLong(0L)
+    private val encodeQueue = LinkedBlockingQueue<PcmPacket>(120) // ~12 s headroom
 
-    private var workerThread: Thread? = null
+    private var readerThread: Thread? = null
+    private var encoderThread: Thread? = null
 
     val recordedDurationMs: Long
         get() = (totalSamples.get() * 1000L) / SAMPLE_RATE
@@ -36,6 +42,7 @@ class AacPcmRecorder(
         if (isRunning.getAndSet(true)) return
         isPaused.set(false)
         totalSamples.set(0L)
+        encodeQueue.clear()
 
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
@@ -51,7 +58,7 @@ class AacPcmRecorder(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
+            minBuf * 4
         )
 
         val format = MediaFormat.createAudioFormat(
@@ -70,11 +77,10 @@ class AacPcmRecorder(
 
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        workerThread = Thread({
+        encoderThread = Thread({
             var trackIndex = -1
             var muxerStarted = false
             val bufferInfo = MediaCodec.BufferInfo()
-            val pcmBuffer = ByteArray(CHUNK_BYTES)
 
             fun drainEncoder(endOfStream: Boolean) {
                 while (true) {
@@ -109,6 +115,46 @@ class AacPcmRecorder(
             }
 
             try {
+                while (true) {
+                    val packet = encodeQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                    if (packet.isEos) {
+                        val eosIndex = codec.dequeueInputBuffer(20_000L)
+                        if (eosIndex >= 0) {
+                            codec.queueInputBuffer(eosIndex, 0, 0, packet.ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        }
+                        drainEncoder(endOfStream = true)
+                        break
+                    }
+
+                    var offset = 0
+                    val data = packet.bytes
+                    while (offset < data.size) {
+                        val inIndex = codec.dequeueInputBuffer(10_000L)
+                        if (inIndex >= 0) {
+                            val inBuf = codec.getInputBuffer(inIndex) ?: break
+                            inBuf.clear()
+                            val toCopy = (data.size - offset).coerceAtMost(inBuf.remaining())
+                            inBuf.put(data, offset, toCopy)
+                            val chunkPtsUs = packet.ptsUs + ((offset / 2L) * 1_000_000L) / SAMPLE_RATE
+                            codec.queueInputBuffer(inIndex, 0, toCopy, chunkPtsUs, 0)
+                            offset += toCopy
+                        }
+                        drainEncoder(endOfStream = false)
+                    }
+                }
+            } finally {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                if (muxerStarted) {
+                    runCatching { muxer.stop() }
+                }
+                runCatching { muxer.release() }
+            }
+        }, "LectureNote-Encoder").apply { start() }
+
+        readerThread = Thread({
+            val pcmBuffer = ByteArray(CHUNK_BYTES)
+            try {
                 audioRecord.startRecording()
                 while (isRunning.get()) {
                     val read = audioRecord.read(pcmBuffer, 0, pcmBuffer.size)
@@ -124,44 +170,24 @@ class AacPcmRecorder(
                     totalSamples.addAndGet(samples.toLong())
                     val chunkEndMs = recordedDurationMs
 
-                    // Feed AAC encoder
-                    var offset = 0
-                    while (offset < read && isRunning.get()) {
-                        val inIndex = codec.dequeueInputBuffer(10_000L)
-                        if (inIndex >= 0) {
-                            val inBuf = codec.getInputBuffer(inIndex) ?: break
-                            inBuf.clear()
-                            val toCopy = (read - offset).coerceAtMost(inBuf.remaining())
-                            inBuf.put(chunkCopy, offset, toCopy)
-                            val chunkPtsUs = ptsUs + ((offset / 2L) * 1_000_000L) / SAMPLE_RATE
-                            codec.queueInputBuffer(inIndex, 0, toCopy, chunkPtsUs, 0)
-                            offset += toCopy
-                        }
-                        drainEncoder(endOfStream = false)
+                    // Never block AudioRecord reader on encoder pressure
+                    if (!encodeQueue.offer(PcmPacket(chunkCopy, ptsUs))) {
+                        encodeQueue.poll()
+                        encodeQueue.offer(PcmPacket(chunkCopy, ptsUs))
                     }
 
-                    // Stream PCM chunk to Gemini Live ASR
                     onPcmChunk(chunkCopy, chunkEndMs)
                 }
-
-                // Signal EOS to MediaCodec cleanly
-                val eosIndex = codec.dequeueInputBuffer(10_000L)
-                if (eosIndex >= 0) {
-                    val eosPtsUs = (totalSamples.get() * 1_000_000L) / SAMPLE_RATE
-                    codec.queueInputBuffer(eosIndex, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                }
-                drainEncoder(endOfStream = true)
             } finally {
                 runCatching { audioRecord.stop() }
                 runCatching { audioRecord.release() }
-                runCatching { codec.stop() }
-                runCatching { codec.release() }
-                if (muxerStarted) {
-                    runCatching { muxer.stop() }
-                }
-                runCatching { muxer.release() }
+                val eosPtsUs = (totalSamples.get() * 1_000_000L) / SAMPLE_RATE
+                encodeQueue.offer(PcmPacket(ByteArray(0), eosPtsUs, isEos = true))
             }
-        }, "LectureNote-Recorder").apply { start() }
+        }, "LectureNote-Recorder").apply {
+            priority = Thread.MAX_PRIORITY - 1
+            start()
+        }
     }
 
     fun setPaused(paused: Boolean) {
@@ -170,8 +196,10 @@ class AacPcmRecorder(
 
     fun stop(): Long {
         if (!isRunning.getAndSet(false)) return recordedDurationMs
-        runCatching { workerThread?.join(3_000L) }
-        workerThread = null
+        runCatching { readerThread?.join(2_000L) }
+        runCatching { encoderThread?.join(3_000L) }
+        readerThread = null
+        encoderThread = null
         return recordedDurationMs
     }
 
