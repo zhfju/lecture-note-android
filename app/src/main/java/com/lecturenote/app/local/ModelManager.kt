@@ -35,8 +35,13 @@ enum class LocalModelId(
     ),
     HY_MT3(
         displayName = "Hy-MT3-1.8B",
-        subtitle = "離線繁體中文同步翻譯（Q4_K_M）",
+        subtitle = "離線繁體中文同步翻譯（Q4_K_M，僅外文觸發）",
         approxSizeBytes = 1_350_000_000L // ~1.35 GB GGUF
+    ),
+    SEMANTIC_REFINER(
+        displayName = "Qwen2.5-1.5B-Instruct",
+        subtitle = "離線語意修正（同音錯字／口語斷句潤飾，選配）",
+        approxSizeBytes = 1_117_320_736L // ~1.04 GB GGUF
     )
 }
 
@@ -75,6 +80,7 @@ class ModelManager(context: Context) {
     val sileroVadFile = File(modelsRoot, "silero_vad.onnx")
     val qwenDir = File(modelsRoot, QWEN_DIR_NAME)
     val hyMtFile = File(modelsRoot, HY_MT3_FILENAME)
+    val refinerFile = File(modelsRoot, REFINER_FILENAME)
 
     private val _statuses = MutableStateFlow(computeInitialStatuses())
     val statuses: StateFlow<Map<LocalModelId, ModelStatus>> = _statuses.asStateFlow()
@@ -91,6 +97,10 @@ class ModelManager(context: Context) {
         return hyMtFile.exists() && hyMtFile.length() > 500_000_000L
     }
 
+    fun isRefinerReady(): Boolean {
+        return refinerFile.exists() && refinerFile.length() > 500_000_000L
+    }
+
     fun refreshStatuses() {
         _statuses.update { current ->
             current.toMutableMap().apply {
@@ -99,6 +109,9 @@ class ModelManager(context: Context) {
                 }
                 if (jobs[LocalModelId.HY_MT3]?.isActive != true) {
                     this[LocalModelId.HY_MT3] = if (isTranslatorReady()) ModelStatus.Ready else ModelStatus.NotDownloaded
+                }
+                if (jobs[LocalModelId.SEMANTIC_REFINER]?.isActive != true) {
+                    this[LocalModelId.SEMANTIC_REFINER] = if (isRefinerReady()) ModelStatus.Ready else ModelStatus.NotDownloaded
                 }
             }
         }
@@ -111,6 +124,7 @@ class ModelManager(context: Context) {
                 when (id) {
                     LocalModelId.QWEN3_ASR -> downloadQwenAndVad()
                     LocalModelId.HY_MT3 -> downloadHyMt()
+                    LocalModelId.SEMANTIC_REFINER -> downloadRefiner()
                 }
                 setStatus(id, ModelStatus.Ready)
             } catch (_: CancellationException) {
@@ -144,6 +158,10 @@ class ModelManager(context: Context) {
                     hyMtFile.delete()
                     File(modelsRoot, "$HY_MT3_FILENAME.part").delete()
                 }
+                LocalModelId.SEMANTIC_REFINER -> {
+                    refinerFile.delete()
+                    File(modelsRoot, "$REFINER_FILENAME.part").delete()
+                }
             }
             refreshStatuses()
         }
@@ -152,6 +170,7 @@ class ModelManager(context: Context) {
     private fun isModelReady(id: LocalModelId): Boolean = when (id) {
         LocalModelId.QWEN3_ASR -> isAsrReady()
         LocalModelId.HY_MT3 -> isTranslatorReady()
+        LocalModelId.SEMANTIC_REFINER -> isRefinerReady()
     }
 
     private fun setStatus(id: LocalModelId, status: ModelStatus) {
@@ -223,6 +242,22 @@ class ModelManager(context: Context) {
                 }
             )
             check(isTranslatorReady()) { "翻譯模型檔案不完整" }
+        }
+    }
+
+    private suspend fun downloadRefiner() = withContext(Dispatchers.IO) {
+        if (!isRefinerReady()) {
+            downloadResumable(
+                url = REFINER_URL,
+                target = refinerFile,
+                onProgress = { got, total ->
+                    setStatus(
+                        LocalModelId.SEMANTIC_REFINER,
+                        ModelStatus.Downloading(got, if (total > 0L) total else LocalModelId.SEMANTIC_REFINER.approxSizeBytes)
+                    )
+                }
+            )
+            check(isRefinerReady()) { "語意修正模型檔案不完整" }
         }
     }
 
@@ -325,13 +360,15 @@ class ModelManager(context: Context) {
 
     private fun computeInitialStatuses(): Map<LocalModelId, ModelStatus> = mapOf(
         LocalModelId.QWEN3_ASR to if (isAsrReady()) ModelStatus.Ready else ModelStatus.NotDownloaded,
-        LocalModelId.HY_MT3 to if (isTranslatorReady()) ModelStatus.Ready else ModelStatus.NotDownloaded
+        LocalModelId.HY_MT3 to if (isTranslatorReady()) ModelStatus.Ready else ModelStatus.NotDownloaded,
+        LocalModelId.SEMANTIC_REFINER to if (isRefinerReady()) ModelStatus.Ready else ModelStatus.NotDownloaded
     )
 
     companion object {
         const val QWEN_DIR_NAME = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
         const val QWEN_ARCHIVE_NAME = "$QWEN_DIR_NAME.tar.bz2"
         const val HY_MT3_FILENAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
+        const val REFINER_FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
 
         const val SILERO_VAD_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
@@ -339,5 +376,7 @@ class ModelManager(context: Context) {
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$QWEN_ARCHIVE_NAME"
         const val HY_MT3_URL =
             "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/$HY_MT3_FILENAME"
+        const val REFINER_URL =
+            "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/$REFINER_FILENAME"
     }
 }

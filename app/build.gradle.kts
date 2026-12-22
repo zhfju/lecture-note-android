@@ -95,5 +95,8 @@ dependencies {
     // Pure-JVM .tar.bz2 extraction for downloaded Qwen3-ASR archive
     implementation("org.apache.commons:commons-compress:1.27.1")
 
+    // Pure-JVM offline Simplified -> Traditional Chinese (Taiwan) conversion
+    implementation("com.github.houbb:opencc4j:1.14.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
