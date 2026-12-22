@@ -8,9 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -20,16 +17,15 @@ import com.lecturenote.app.R
 import com.lecturenote.app.data.RecordingEntity
 import com.lecturenote.app.data.SegmentEntity
 import com.lecturenote.app.export.ExportFormatter
-import com.lecturenote.app.gemini.GeminiLiveTranscriber
-import com.lecturenote.app.gemini.GeminiTextProcessor
-import com.lecturenote.app.gemini.SegmentRefInput
+import com.lecturenote.app.local.LocalHyMtTranslator
+import com.lecturenote.app.local.LocalQwenAsrEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -40,88 +36,35 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground microphone service keeping `.m4a` recording and Gemini streaming alive
- * with screen off or app in background.
+ * 100% offline microphone ForegroundService:
+ * - Captures 16 kHz PCM once via AudioRecord -> AAC `.m4a` + Qwen3-ASR-0.6B-int8 (sherpa-onnx)
+ * - Lazily loads Hy-MT3-1.8B-Q4_K_M.gguf (llama.cpp) ONLY when right translation drawer opens
+ * - Translates strictly from the current sentence onward (no historical backfill)
  */
 class RecordingService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private lateinit var app: LectureNoteApp
-    private lateinit var transcriber: GeminiLiveTranscriber
-    private lateinit var textProcessor: GeminiTextProcessor
-    private lateinit var connectivityManager: ConnectivityManager
-
     private var recorder: AacPcmRecorder? = null
+    private var asrEngine: LocalQwenAsrEngine? = null
+    private var translator: LocalHyMtTranslator? = null
+
     private var timerJob: Job? = null
-    private var connCollectorJob: Job? = null
-    private var apiKeyJob: Job? = null
+    private var translationWorkerJob: Job? = null
+    private var translationChannel = Channel<SegmentEntity>(Channel.UNLIMITED)
 
     private var activeRecordingId: String? = null
     private val segmentIndexCounter = AtomicInteger(0)
 
-    // Utterance start timestamp tracking (in recording-audio timeline ms)
-    @Volatile private var currentUtteranceStartMs: Long = 0L
-    @Volatile private var utteranceOpen: Boolean = false
-
-    // Strict "no backfill" threshold: only segments with index >= translateFromIndex get translated
     @Volatile private var translationEnabled: Boolean = false
     @Volatile private var translateFromIndex: Int = Int.MAX_VALUE
-
-    // Rolling queue of recent finalized segments (last 3) for context refinement
-    private val recentSegments = ArrayDeque<Pair<SegmentEntity, Boolean>>()
-    private val refineLock = Any()
-    private var refineJob: Job? = null
-
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            transcriber.onNetworkChanged(true)
-        }
-
-        override fun onLost(network: Network) {
-            transcriber.onNetworkChanged(isOnline())
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
         app = application as LectureNoteApp
-        textProcessor = GeminiTextProcessor(app.httpClient)
-        connectivityManager = getSystemService(ConnectivityManager::class.java)
+        translator = LocalHyMtTranslator(app.modelManager.hyMtFile)
         ensureNotificationChannel()
-
-        transcriber = GeminiLiveTranscriber(
-            httpClient = app.httpClient,
-            scope = serviceScope,
-            onInterim = { interim ->
-                val currentMs = recorder?.recordedDurationMs ?: 0L
-                if (!utteranceOpen) {
-                    utteranceOpen = true
-                    currentUtteranceStartMs = (currentMs - 400L).coerceAtLeast(0L)
-                }
-                RecordingSessionHub.update { it.copy(interimText = interim) }
-            },
-            onFinal = { finalized ->
-                handleFinalizedSentence(finalized)
-            },
-            onErrorMessage = { msg ->
-                RecordingSessionHub.update { it.copy(statusHint = msg) }
-            }
-        )
-
-        connectivityManager.registerDefaultNetworkCallback(networkCallback)
-
-        connCollectorJob = serviceScope.launch {
-            transcriber.state.collectLatest { st ->
-                RecordingSessionHub.update { it.copy(connectionState = st) }
-            }
-        }
-
-        apiKeyJob = serviceScope.launch {
-            app.preferences.apiKey.collectLatest { key ->
-                transcriber.updateApiKey(key)
-            }
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -151,11 +94,11 @@ class RecordingService : Service() {
 
         activeRecordingId = id
         segmentIndexCounter.set(0)
-        currentUtteranceStartMs = 0L
-        utteranceOpen = false
         translationEnabled = false
         translateFromIndex = Int.MAX_VALUE
-        synchronized(refineLock) { recentSegments.clear() }
+        if (translator == null) {
+            translator = LocalHyMtTranslator(app.modelManager.hyMtFile)
+        }
 
         RecordingSessionHub.update {
             RecordingUiSnapshot(
@@ -165,7 +108,7 @@ class RecordingService : Service() {
                 elapsedMs = 0L,
                 interimText = "",
                 translationEnabled = false,
-                connectionState = transcriber.state.value
+                statusHint = if (app.modelManager.isAsrReady()) "載入語音模型中" else "未下載語音模型"
             )
         }
 
@@ -188,17 +131,34 @@ class RecordingService : Service() {
             )
         }
 
+        if (app.modelManager.isAsrReady()) {
+            val engine = LocalQwenAsrEngine(
+                modelDir = app.modelManager.qwenDir,
+                sileroVadFile = app.modelManager.sileroVadFile,
+                onReadyChanged = { _, hint ->
+                    RecordingSessionHub.update { it.copy(statusHint = hint) }
+                },
+                onInterim = { preview ->
+                    RecordingSessionHub.update { it.copy(interimText = preview) }
+                },
+                onFinal = { text, startMs, endMs ->
+                    handleFinalizedSentence(text, startMs, endMs)
+                }
+            )
+            asrEngine = engine
+            engine.start()
+        }
+
         val pcmRecorder = AacPcmRecorder(
             outputFile = audioFile,
             onPcmChunk = { chunk, _ ->
-                transcriber.sendPcmChunk(chunk)
+                asrEngine?.feedPcm16kMono(chunk)
             }
         )
         recorder = pcmRecorder
         pcmRecorder.start()
 
-        transcriber.onNetworkChanged(isOnline())
-        transcriber.start(app.preferences.apiKey.value)
+        startTranslationWorker()
 
         timerJob?.cancel()
         timerJob = serviceScope.launch {
@@ -220,10 +180,30 @@ class RecordingService : Service() {
         }
     }
 
+    private fun startTranslationWorker() {
+        translationWorkerJob?.cancel()
+        translationChannel = Channel(Channel.UNLIMITED)
+        translationWorkerJob = serviceScope.launch {
+            for (seg in translationChannel) {
+                if (!translationEnabled || seg.segmentIndex < translateFromIndex) continue
+                val localTrans = translator ?: continue
+                val res = localTrans.translateToTraditionalChinese(seg.text)
+                val translated = res.getOrNull()?.trim()
+                if (!translated.isNullOrEmpty() && translationEnabled && seg.segmentIndex >= translateFromIndex) {
+                    app.database.lectureDao().updateSegmentTranslation(seg.id, translated)
+                } else if (res.isFailure) {
+                    RecordingSessionHub.update {
+                        it.copy(statusHint = res.exceptionOrNull()?.message?.take(36) ?: "翻譯失敗")
+                    }
+                }
+            }
+        }
+    }
+
     private fun setPaused(paused: Boolean) {
         if (activeRecordingId == null) return
         recorder?.setPaused(paused)
-        transcriber.setPaused(paused)
+        asrEngine?.setPaused(paused)
         RecordingSessionHub.update { it.copy(isPaused = paused) }
         updateNotification(recorder?.recordedDurationMs ?: 0L, paused)
     }
@@ -232,28 +212,52 @@ class RecordingService : Service() {
         if (translationEnabled == enabled) return
         translationEnabled = enabled
         if (enabled) {
-            // Only translate sentences finalized from this moment onward (no historical backfill)
+            if (!app.modelManager.isTranslatorReady()) {
+                RecordingSessionHub.update {
+                    it.copy(translationEnabled = true, statusHint = "未下載翻譯模型")
+                }
+                return
+            }
+            // Translate strictly from new sentences onward (no historical backfill)
             translateFromIndex = segmentIndexCounter.get()
+            RecordingSessionHub.update {
+                it.copy(translationEnabled = true, statusHint = "載入翻譯模型中")
+            }
+            serviceScope.launch {
+                val loadResult = translator?.ensureLoaded()
+                if (loadResult?.isSuccess == true) {
+                    RecordingSessionHub.update { st ->
+                        if (st.statusHint == "載入翻譯模型中") st.copy(statusHint = null) else st
+                    }
+                } else {
+                    RecordingSessionHub.update {
+                        it.copy(statusHint = loadResult?.exceptionOrNull()?.message?.take(36) ?: "翻譯模型載入失敗")
+                    }
+                }
+            }
         } else {
             translateFromIndex = Int.MAX_VALUE
-            refineJob?.cancel()
+            // Drain any stale queued sentences immediately when right drawer closes
+            while (translationChannel.tryReceive().isSuccess) {
+                // discard
+            }
+            RecordingSessionHub.update { st ->
+                val clearedHint = if (st.statusHint == "未下載翻譯模型" || st.statusHint == "載入翻譯模型中") {
+                    null
+                } else {
+                    st.statusHint
+                }
+                st.copy(translationEnabled = false, statusHint = clearedHint)
+            }
         }
-        RecordingSessionHub.update { it.copy(translationEnabled = enabled) }
     }
 
-    private fun handleFinalizedSentence(text: String) {
+    private fun handleFinalizedSentence(text: String, startMs: Long, endMs: Long) {
         val recordingId = activeRecordingId ?: return
-        val endMs = (recorder?.recordedDurationMs ?: 0L).coerceAtLeast(100L)
-        val startMs = if (utteranceOpen) {
-            currentUtteranceStartMs.coerceIn(0L, (endMs - 300L).coerceAtLeast(0L))
-        } else {
-            (endMs - 2_000L).coerceAtLeast(0L)
-        }
-        utteranceOpen = false
-        currentUtteranceStartMs = endMs
-
         val idx = segmentIndexCounter.getAndIncrement()
-        val shouldTranslate = translationEnabled && idx >= translateFromIndex
+        val shouldTranslate = translationEnabled &&
+            idx >= translateFromIndex &&
+            app.modelManager.isTranslatorReady()
 
         RecordingSessionHub.update { it.copy(interimText = "") }
 
@@ -267,82 +271,9 @@ class RecordingService : Service() {
                 translation = null
             )
             val rowId = app.database.lectureDao().insertSegment(entity)
-            val saved = entity.copy(id = rowId)
-
-            val window: List<Pair<SegmentEntity, Boolean>>
-            synchronized(refineLock) {
-                recentSegments.addLast(saved to shouldTranslate)
-                while (recentSegments.size > 3) {
-                    recentSegments.removeFirst()
-                }
-                window = recentSegments.toList()
+            if (shouldTranslate) {
+                translationChannel.trySend(entity.copy(id = rowId))
             }
-
-            triggerRefinement(window)
-        }
-    }
-
-    private fun triggerRefinement(window: List<Pair<SegmentEntity, Boolean>>) {
-        val apiKey = app.preferences.apiKey.value
-        if (apiKey.isBlank() || !isOnline()) return
-
-        refineJob?.cancel()
-        refineJob = serviceScope.launch {
-            val model = app.preferences.textModel.value
-            val currentTranslateEnabled = translationEnabled
-            val currentFromIndex = translateFromIndex
-
-            val inputs = window.map { (seg, markedForTranslate) ->
-                val wantsTrans = currentTranslateEnabled && markedForTranslate && seg.segmentIndex >= currentFromIndex
-                SegmentRefInput(
-                    id = seg.id,
-                    text = seg.text,
-                    shouldTranslate = wantsTrans
-                )
-            }
-
-            val result = textProcessor.refineAndTranslate(apiKey, model, inputs)
-            val outputs = result.getOrNull() ?: return@launch
-            val dao = app.database.lectureDao()
-            val revisedIds = mutableSetOf<Long>()
-
-            val originalById = window.associate { it.first.id to it.first }
-            for (out in outputs) {
-                val orig = originalById[out.id] ?: continue
-                val textChanged = out.refinedText.isNotBlank() && out.refinedText != orig.text
-                val trans = out.translationZhTw?.takeIf { it.isNotBlank() }
-                    ?.takeIf { translationEnabled && orig.segmentIndex >= translateFromIndex }
-
-                if (textChanged && trans != null) {
-                    dao.updateSegmentBoth(orig.id, out.refinedText, trans)
-                    revisedIds.add(orig.id)
-                    updateCachedSegment(orig.id, out.refinedText)
-                } else if (textChanged) {
-                    dao.updateSegmentText(orig.id, out.refinedText)
-                    revisedIds.add(orig.id)
-                    updateCachedSegment(orig.id, out.refinedText)
-                } else if (trans != null) {
-                    dao.updateSegmentTranslation(orig.id, trans)
-                }
-            }
-
-            if (revisedIds.isNotEmpty()) {
-                RecordingSessionHub.update { it.copy(recentlyRevisedIds = revisedIds) }
-                delay(1200L)
-                RecordingSessionHub.update { state ->
-                    state.copy(recentlyRevisedIds = state.recentlyRevisedIds - revisedIds)
-                }
-            }
-        }
-    }
-
-    private fun updateCachedSegment(id: Long, newText: String) {
-        synchronized(refineLock) {
-            val updated = recentSegments.map { (seg, flag) ->
-                if (seg.id == id) seg.copy(text = newText) to flag else seg to flag
-            }
-            recentSegments.clear()
-            recentSegments.addAll(updated)
         }
     }
 
@@ -353,25 +284,30 @@ class RecordingService : Service() {
         }
         activeRecordingId = null
         timerJob?.cancel()
-        refineJob?.cancel()
 
-        transcriber.stop()
         val finalDurationMs = recorder?.stop() ?: 0L
         recorder = null
 
-        serviceScope.launch {
-            app.database.lectureDao().updateDuration(recordingId, finalDurationMs)
-        }
+        asrEngine?.stop()
+        asrEngine = null
+
+        translationEnabled = false
+        translationChannel.close()
+        val oldTransJob = translationWorkerJob
+        translationWorkerJob = null
+        val localTranslator = translator
+        translator = null
 
         RecordingSessionHub.reset()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
 
-    private fun isOnline(): Boolean {
-        val net = connectivityManager.activeNetwork ?: return false
-        val caps = connectivityManager.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        serviceScope.launch {
+            oldTransJob?.cancel()
+            oldTransJob?.join()
+            localTranslator?.releaseAsync()
+            app.database.lectureDao().updateDuration(recordingId, finalDurationMs)
+            stopSelf()
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -438,13 +374,12 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
-        runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
-        connCollectorJob?.cancel()
-        apiKeyJob?.cancel()
         timerJob?.cancel()
-        refineJob?.cancel()
-        transcriber.stop()
+        translationChannel.close()
+        translationWorkerJob?.cancel()
+        asrEngine?.stop()
         recorder?.stop()
+        translator?.release()
         serviceScope.cancel()
         super.onDestroy()
     }

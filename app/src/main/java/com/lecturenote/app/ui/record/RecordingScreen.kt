@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,18 +35,19 @@ import androidx.compose.ui.unit.dp
 import com.lecturenote.app.LectureNoteApp
 import com.lecturenote.app.audio.RecordingService
 import com.lecturenote.app.audio.RecordingSessionHub
+import com.lecturenote.app.data.SegmentEntity
 import com.lecturenote.app.export.ExportFormatter
-import com.lecturenote.app.gemini.LiveConnectionState
 import com.lecturenote.app.ui.components.SyncedTranscriptWorkspace
 import com.lecturenote.app.ui.theme.Palette
+import kotlinx.coroutines.flow.flowOf
 
 /**
- * Ultra-minimalist recording screen:
- * - No KeepScreenOn flag (per user preference; foreground service keeps recording alive with screen off)
+ * Ultra-minimalist 100% offline recording screen:
+ * - No KeepScreenOn flag (foreground service keeps recording alive with screen off)
  * - No redundant buttons, labels, badges, borders, switches, or waveforms
- * - Left edge snap drawer (0 or 1/3): live interim transcript
+ * - Left edge snap drawer (0 or 1/3): live interim transcript (Qwen3-ASR-0.6B-int8)
  * - Center pane: finalized full sentences (auto-return to latest after 3s idle)
- * - Right edge snap drawer (0 or 1/3): opening/closing directly controls translation on/off,
+ * - Right edge snap drawer (0 or 1/3): opening/closing directly controls Hy-MT3-1.8B translation,
  *   row-synced vertically with the center pane with no independent scroll
  */
 @Composable
@@ -58,11 +60,11 @@ fun RecordingScreen(
     val snapshot by RecordingSessionHub.state.collectAsState()
     val recordingId = snapshot.recordingId
 
-    val segmentsFlow = androidx.compose.runtime.remember(recordingId) {
+    val segmentsFlow = remember(recordingId) {
         if (recordingId != null) {
             app.database.lectureDao().observeSegments(recordingId)
         } else {
-            kotlinx.coroutines.flow.flowOf<List<com.lecturenote.app.data.SegmentEntity>>(emptyList())
+            flowOf<List<SegmentEntity>>(emptyList())
         }
     }
     val segments by segmentsFlow.collectAsState(initial = emptyList())
@@ -90,7 +92,7 @@ fun RecordingScreen(
             recentlyRevisedIds = snapshot.recentlyRevisedIds
         )
 
-        // Minimal top chrome: back icon + subtle dot & timer (status hint only on issue)
+        // Minimal top chrome: back icon + subtle dot & timer (status hint only while loading/error)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -108,11 +110,7 @@ fun RecordingScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            val dotColor = when {
-                snapshot.isPaused -> Palette.TextMuted
-                snapshot.connectionState == LiveConnectionState.OFFLINE -> Color(0xFFF59E0B)
-                else -> Palette.RecordDot
-            }
+            val dotColor = if (snapshot.isPaused) Palette.TextMuted else Palette.RecordDot
             Box(
                 modifier = Modifier
                     .size(7.dp)
@@ -125,18 +123,11 @@ fun RecordingScreen(
                 style = MaterialTheme.typography.titleMedium.copy(color = Palette.TextPrimary)
             )
 
-            // Quiet inline issue notice only when offline, missing key, or error
-            val issueText = when (snapshot.connectionState) {
-                LiveConnectionState.OFFLINE -> "離線"
-                LiveConnectionState.NO_KEY -> "無 Key"
-                LiveConnectionState.RECONNECTING -> "重連中"
-                LiveConnectionState.ERROR -> snapshot.statusHint ?: "錯誤"
-                else -> null
-            }
-            if (issueText != null) {
+            val hint = snapshot.statusHint
+            if (!hint.isNullOrBlank()) {
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
-                    text = issueText,
+                    text = hint,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -145,7 +136,7 @@ fun RecordingScreen(
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        // Minimal bottom controls: pause/resume icon + stop purple circle (no labels, no waveform)
+        // Minimal bottom controls: pause/resume icon + stop purple circle
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)

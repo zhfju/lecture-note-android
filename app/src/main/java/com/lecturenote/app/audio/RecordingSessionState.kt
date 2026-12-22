@@ -1,6 +1,5 @@
 package com.lecturenote.app.audio
 
-import com.lecturenote.app.gemini.LiveConnectionState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,7 +11,6 @@ data class RecordingUiSnapshot(
     val elapsedMs: Long = 0L,
     val interimText: String = "",
     val translationEnabled: Boolean = false,
-    val connectionState: LiveConnectionState = LiveConnectionState.IDLE,
     val statusHint: String? = null,
     val recentlyRevisedIds: Set<Long> = emptySet()
 )

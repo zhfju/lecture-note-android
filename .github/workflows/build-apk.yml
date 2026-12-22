@@ -24,6 +24,13 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Download official sherpa-onnx 2.0.4 Android AAR
+        run: |
+          mkdir -p app/libs
+          curl -fSL -o app/libs/sherpa-onnx-2.0.4.aar \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+          ls -lh app/libs/sherpa-onnx-2.0.4.aar
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 

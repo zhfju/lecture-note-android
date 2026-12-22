@@ -13,10 +13,15 @@ android {
         applicationId = "com.lecturenote.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // Galaxy Tab S11 is arm64-v8a; keeps APK lean and fast
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -46,6 +51,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 }
 
@@ -72,14 +80,20 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
 
-    // Networking & WebSocket for Gemini Live API
+    // OkHttp for resumable in-app model downloads
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Encrypted local API key storage
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // On-device ASR (Qwen3-ASR-0.6B-int8 + Silero VAD) via official sherpa-onnx AAR
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+
+    // On-device translation (Hy-MT3-1.8B GGUF) via prebuilt llama.cpp b9878 AAR (arm64-v8a, 16KB page ready)
+    implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
+
+    // Pure-JVM .tar.bz2 extraction for downloaded Qwen3-ASR archive
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

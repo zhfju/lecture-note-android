@@ -10,3 +10,4 @@ app/build/
 .cxx/
 *.keystore
 *.jks
+app/libs/*.aar
