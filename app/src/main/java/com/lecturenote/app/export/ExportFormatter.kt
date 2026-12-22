@@ -92,6 +92,7 @@ object ExportFormatter {
                         input.copyTo(output)
                     }
                 }
+                Unit
             }
         }
 
